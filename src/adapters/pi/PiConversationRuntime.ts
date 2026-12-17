@@ -1593,20 +1593,36 @@ export function extractLastAssistantFailureRaw(session: AgentSession): string | 
 }
 
 /**
- * 本轮失败检测：把扫描范围限定在 baseline 之后新增的消息上。
- * grew=false（本轮没追加任何消息）时不报错，避免把上一轮的错误当成本轮失败。
+ * 本轮失败检测：把扫描范围限定在**本轮**消息上。
+ *
+ * 为什么不用「baseline 之后的下标」：压缩会把 session.messages 截短，压缩后的长度可能比
+ * baseline 还小，这时按下标切就会切空、用户又回到 "No response."（正是本 PR 要消灭的症状）。
+ * 改用消息角色定位：本轮 = 最后一条 user 消息之后的部分（工具结果与后续 assistant 都算本轮）。
+ * grew=false 且没压缩（本轮根本没追加消息）时直接不报，避免把上一轮的错误当成本轮失败。
  */
 export function failureNoticeForTurn(input: {
   messages: unknown[];
   baselineMessageCount: number;
   grew?: boolean;
 }): { raw?: string; notice?: string } {
-  const grew = input.grew ?? input.messages.length > input.baselineMessageCount;
-  if (!grew) return {};
-  const turn = input.messages.slice(input.baselineMessageCount);
+  const messages = input.messages ?? [];
+  const grew = input.grew ?? messages.length > input.baselineMessageCount;
+  const compacted = messages.length < input.baselineMessageCount;
+  if (!grew && !compacted) return {};
+  const lastUserIndex = lastUserMessageIndex(messages);
+  const turn = lastUserIndex >= 0
+    ? messages.slice(lastUserIndex + 1)
+    : messages.slice(Math.min(input.baselineMessageCount, messages.length));
   const raw = extractLastAssistantFailureRaw({ messages: turn } as unknown as AgentSession);
   if (raw === undefined) return {};
   return { raw, notice: formatErrorNotice(raw) };
+}
+
+function lastUserMessageIndex(messages: unknown[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if ((messages[i] as { role?: string } | undefined)?.role === "user") return i;
+  }
+  return -1;
 }
 
 /** 展示用的失败提示：脱敏 + 压行 + 限量。
@@ -1624,13 +1640,20 @@ export function extractLastAssistantFailure(session: AgentSession): string | und
 }
 
 /** 绝对路径（含 Windows 盘符）与常见 token 形态，展示前一律糊掉 */
-const ABSOLUTE_PATH = /(?:[A-Za-z]:\\|\\\\)[^\s:'"`,;()\[\]]+|(?<![\w.:/])\/(?:[^\s:'"`,;()\[\]/]+\/)+[^\s:'"`,;()\[\]/]*/g;
+const ABSOLUTE_PATH = /(?:[A-Za-z]:\\|\\\\)[^\s:'"`,;()\[\]]+|(?<![\w.:])\/(?:[^\s:'"`,;()\[\]/]+\/)+[^\s:'"`,;()\[\]/]*/g;
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/Bearer\s+[A-Za-z0-9._~/+=-]{8,}/gi, "Bearer ***"],
   [/\beyJ[A-Za-z0-9._-]{10,}/g, "eyJ***"],
   [/\bsk-[A-Za-z0-9_-]{8,}/g, "sk-***"],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "gh*_***"],
+  [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, "github_pat_***"],
+  [/\bAKIA[0-9A-Z]{12,}/g, "AKIA***"],
   [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, "xox*-***"],
-  [/\b(x-api-key|x-goog-api-key|api[-_]?key|token|secret|password|authorization)\b\s*[:=]\s*["']?[^\s"',;]{6,}/gi, "$1=***"],
+  // 既盖 `key=value` / `?key=value`（查询串），也盖 `apiKey: value` / `token: "…"`
+  [
+    /\b(x-api-key|x-goog-api-key|api[-_]?key|key|token|secret|password|authorization)\b\s*[:=]\s*["']?[^\s"'&,;]{6,}/gi,
+    "$1=***",
+  ],
 ];
 
 /**
@@ -1645,6 +1668,8 @@ export function formatErrorNotice(raw: string): string {
     .filter(Boolean)
     .slice(0, 2);
   let text = lines.join(" ");
+  // ESM 栈帧是 `file:///Users/…`（Node 自己就这么打）：先去协议头，再降级为文件名
+  text = text.replace(/\bfile:\/\//g, "");
   text = text.replace(ABSOLUTE_PATH, (match) => basename(match.replace(/\\/g, "/")) || match);
   for (const [pattern, replacement] of SECRET_PATTERNS) text = text.replace(pattern, replacement);
   text = text.trim() || "模型调用失败（未返回错误详情）";

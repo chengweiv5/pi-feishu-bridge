@@ -81,19 +81,36 @@ test("keeps only the first lines of a multi-line error", () => {
   assert.doesNotMatch(notice, /at third/);
 });
 
-test("redacts credentials before they reach the chat", () => {
-  const notice = formatErrorNotice(
-    [
-      "401 Unauthorized: invalid api key sk-proj-abcdefgh12345678",
-      "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload",
-      "slack xoxb-1234567890-abcdefgh; ?key=supersecretvalue&token=anothersecret",
-    ].join("\n"),
-  );
+test("redacts api keys and JWTs (single-line error, so the assertion cannot be vacuous)", () => {
+  const notice = formatErrorNotice("401 Unauthorized: invalid api key sk-proj-abcdefgh12345678");
   assert.doesNotMatch(notice, /sk-proj-abcdefgh12345678/);
-  assert.doesNotMatch(notice, /eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9/);
-  assert.doesNotMatch(notice, /xoxb-1234567890/);
+  assert.match(notice, /sk-\*\*\*/);
+
+  const jwt = formatErrorNotice("Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload");
+  assert.doesNotMatch(jwt, /eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9/);
+  assert.doesNotMatch(jwt, /payload/);
+  assert.match(jwt, /\*\*\*/);
+});
+
+test("redacts query-string credentials, including a bare key=", () => {
+  const notice = formatErrorNotice("fetch failed for https://api.example.com/v1?key=supersecretvalue&token=anothersecret");
   assert.doesNotMatch(notice, /supersecretvalue/);
   assert.doesNotMatch(notice, /anothersecret/);
+  assert.match(notice, /key=\*\*\*/);
+});
+
+test("redacts other token shapes (slack / github / aws)", () => {
+  assert.doesNotMatch(formatErrorNotice("slack said xoxb-1234567890-abcdefgh"), /xoxb-1234567890/);
+  assert.doesNotMatch(formatErrorNotice("push failed: ghp_abcdefghij0123456789"), /ghp_abcdefghij0123456789/);
+  assert.doesNotMatch(formatErrorNotice("aws said AKIAIOSFODNN7EXAMPLZ"), /AKIAIOSFODNN7EXAMPLZ/);
+});
+
+test("collapses file:/// ESM stack paths to a bare filename", () => {
+  const notice = formatErrorNotice(
+    "at file:///Users/suwenguang/github/pi-feishu-bridge/dist/openai-responses-AVMLOXIQ.js:12:9",
+  );
+  assert.doesNotMatch(notice, /\/Users\/suwenguang/);
+  assert.match(notice, /openai-responses-AVMLOXIQ\.js:12:9/);
 });
 
 test("does not report a stale error from a previous turn", () => {
@@ -116,6 +133,26 @@ test("reports the error of this turn's assistant message", () => {
   const { raw, notice } = failureNoticeForTurn({ messages, baselineMessageCount: 2 });
   assert.equal(raw, "new boom");
   assert.equal(notice, "new boom");
+});
+
+test("压缩把 messages 截短后仍能报本轮失败（不再回 No response）", () => {
+  // 压缩后的会话比 baseline 短：本轮 = 最后一条 user 消息之后的部分
+  const messages = [
+    { role: "user", content: "[summary of the earlier conversation]" },
+    { role: "user", content: "keep going" },
+    errored("provider 502"),
+  ];
+  const { raw } = failureNoticeForTurn({ messages, baselineMessageCount: 12 });
+  assert.equal(raw, "provider 502");
+});
+
+test("压缩后只加了 user 消息也不报上一轮的错误", () => {
+  const messages = [
+    { role: "user", content: "[summary]" },
+    errored("old boom"),
+    { role: "user", content: "next" },
+  ];
+  assert.deepEqual(failureNoticeForTurn({ messages, baselineMessageCount: 12 }), {});
 });
 
 test("composeTurnAnswer prefers the fresh answer and keeps the notice visible", () => {
