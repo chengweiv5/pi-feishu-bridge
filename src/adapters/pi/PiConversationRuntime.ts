@@ -306,13 +306,19 @@ export class PiConversationRuntime implements ConversationRuntime {
       // 此时只有扩展 notify 的输出可用（只读命令如 /req 状态 全靠它）
       const grew = (session.messages?.length ?? 0) > baselineMessageCount;
       const freshAnswer = grew ? extractLastAssistantText(session) : "";
-      // 模型调用失败时 freshAnswer 为空：优先把错误原因透给用户，而不是回一句 "No response."
-      const failureNotice = freshAnswer ? undefined : extractLastAssistantFailure(session);
-      const answer = freshAnswer || uiNotifyText || (failureNotice ? `⚠️ 模型调用失败：${failureNotice}` : "");
+      // 失败检测只看本轮新增的消息：上一轮的错误不能被当成本轮失败报出来
+      // （grew=false 时本轮没跑模型，自然也没有失败可报）
+      const { raw: failureRaw, notice: failureNotice } = failureNoticeForTurn({
+        messages: session.messages ?? [],
+        baselineMessageCount,
+        grew,
+      });
+      const answer = composeTurnAnswer({ freshAnswer, uiNotifyText, failureNotice });
       debugLog("feishu.prompt.done", {
         key,
         answerLength: answer.length,
         failureNotice,
+        failureRaw,
         grew,
         uiNotifyLength: uiNotifyText.length,
         deltaCount,
@@ -1553,30 +1559,100 @@ function extractAssistantTextDelta(event: any): string | undefined {
   return undefined;
 }
 
+/** 错误摘要上限：够看清原因，又不至于把整屏堆栈刷进飞书卡片 */
+const MAX_ERROR_NOTICE_CHARS = 500;
+
 /**
- * 最近一条 assistant 消息若是**错误收尾**（stopReason === "error"），返回可展示的原因。
- *
- * 为什么需要它：模型调用失败时 Pi 会写一条 content 为空、stopReason=error 的 assistant 消息，
- * 于是 extractLastAssistantText 返回 ""，桥接只能回一句 "No response."（2026-12-12 事故：
- * daemon 升级后懒加载 chunk 缺失，飞书侧只看到「No response.」）。把 errorMessage 透出来，
- * 用户至少知道是模型/环境出错，而不是"机器人坏了"。
+ * 本轮回答的组装规则：正常文本 > 扩展 notify；有失败信息时追加（不替换），
+ * 这样「有半截文本 + stopReason=error」的回合也能看出这一轮其实是失败的。
  */
-export function extractLastAssistantFailure(session: AgentSession): string | undefined {
+export function composeTurnAnswer(input: {
+  freshAnswer: string;
+  uiNotifyText: string;
+  failureNotice?: string;
+}): string {
+  const base = input.freshAnswer || input.uiNotifyText;
+  if (!input.failureNotice) return base;
+  const notice = `⚠️ 模型调用失败：${input.failureNotice}`;
+  return base ? `${base}\n\n${notice}` : notice;
+}
+
+/**
+ * 最近一条 assistant 消息若是**错误收尾**（stopReason === "error"），返回**未脱敏**的原因。
+ * 只返回原文供 debugLog 记录，展示一律走 formatErrorNotice。
+ */
+export function extractLastAssistantFailureRaw(session: AgentSession): string | undefined {
   const messages = [...(session.messages || [])].reverse();
   for (const msg of messages as any[]) {
     if (msg.role !== "assistant") continue;
     if (msg.stopReason !== "error") return undefined;
     const raw = typeof msg.errorMessage === "string" ? msg.errorMessage.trim() : "";
-    if (!raw) return "模型调用失败（未返回错误详情）";
-    return raw.length > MAX_ERROR_NOTICE_CHARS
-      ? `${raw.slice(0, MAX_ERROR_NOTICE_CHARS)}…（已截断）`
-      : raw;
+    return raw || "模型调用失败（未返回错误详情）";
   }
   return undefined;
 }
 
-/** 错误摘要上限：够看清原因，又不至于把整屏堆栈刷进飞书卡片 */
-const MAX_ERROR_NOTICE_CHARS = 500;
+/**
+ * 本轮失败检测：把扫描范围限定在 baseline 之后新增的消息上。
+ * grew=false（本轮没追加任何消息）时不报错，避免把上一轮的错误当成本轮失败。
+ */
+export function failureNoticeForTurn(input: {
+  messages: unknown[];
+  baselineMessageCount: number;
+  grew?: boolean;
+}): { raw?: string; notice?: string } {
+  const grew = input.grew ?? input.messages.length > input.baselineMessageCount;
+  if (!grew) return {};
+  const turn = input.messages.slice(input.baselineMessageCount);
+  const raw = extractLastAssistantFailureRaw({ messages: turn } as unknown as AgentSession);
+  if (raw === undefined) return {};
+  return { raw, notice: formatErrorNotice(raw) };
+}
+
+/** 展示用的失败提示：脱敏 + 压行 + 限量。
+ *
+ * 为什么需要它：模型调用失败时 Pi 会写一条 content 为空、stopReason=error 的 assistant 消息，
+ * 于是 extractLastAssistantText 返回 ""，桥接只能回一句 "No response."（2026-12-12 事故：
+ * daemon 升级后懒加载 chunk 缺失，飞书侧只看到「No response.」）。把 errorMessage 透出来，
+ * 用户至少知道是模型/环境出错，而不是"机器人坏了"。
+ *
+ * 注意：调用方只能传入**本轮**消息，否则上一轮的错误会被当成本轮失败。
+ */
+export function extractLastAssistantFailure(session: AgentSession): string | undefined {
+  const raw = extractLastAssistantFailureRaw(session);
+  return raw === undefined ? undefined : formatErrorNotice(raw);
+}
+
+/** 绝对路径（含 Windows 盘符）与常见 token 形态，展示前一律糊掉 */
+const ABSOLUTE_PATH = /(?:[A-Za-z]:\\|\\\\)[^\s:'"`,;()\[\]]+|(?<![\w.:/])\/(?:[^\s:'"`,;()\[\]/]+\/)+[^\s:'"`,;()\[\]/]*/g;
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/Bearer\s+[A-Za-z0-9._~/+=-]{8,}/gi, "Bearer ***"],
+  [/\beyJ[A-Za-z0-9._-]{10,}/g, "eyJ***"],
+  [/\bsk-[A-Za-z0-9_-]{8,}/g, "sk-***"],
+  [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, "xox*-***"],
+  [/\b(x-api-key|x-goog-api-key|api[-_]?key|token|secret|password|authorization)\b\s*[:=]\s*["']?[^\s"',;]{6,}/gi, "$1=***"],
+];
+
+/**
+ * 把 errorMessage 压成能直接进群聊的短提示：
+ * 保留前两行、去掉换行、绝对路径降级为文件名、常见密钥脱敏、按码点截断。
+ */
+export function formatErrorNotice(raw: string): string {
+  const lines = raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 2);
+  let text = lines.join(" ");
+  text = text.replace(ABSOLUTE_PATH, (match) => basename(match.replace(/\\/g, "/")) || match);
+  for (const [pattern, replacement] of SECRET_PATTERNS) text = text.replace(pattern, replacement);
+  text = text.trim() || "模型调用失败（未返回错误详情）";
+  const chars = Array.from(text);
+  return chars.length > MAX_ERROR_NOTICE_CHARS
+    ? `${chars.slice(0, MAX_ERROR_NOTICE_CHARS).join("")}…（已截断）`
+    : text;
+}
 
 function extractLastAssistantText(session: AgentSession): string {
   const messages = [...(session.messages || [])].reverse();
