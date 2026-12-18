@@ -220,6 +220,23 @@ test("有会话在生成时只提示、不重启，下一句话再试", async ()
   assert.equal(calls.timers.length, 0);
 });
 
+test("检查时不忙、请求重启时已有回复在生成：把实时忙状态交给 restart，不排 shutdown", async () => {
+  let callsToHasActiveRun = 0;
+  const { guard, calls } = makeGuard({
+    hasAnyActiveRun: () => {
+      callsToHasActiveRun += 1;
+      return callsToHasActiveRun > 1; // 第一次检查空闲，请求重启时另一个会话已开始生成
+    },
+    restart: async ({ hasActiveRun }) =>
+      hasActiveRun
+        ? { ok: false, error: "当前还有回复在生成。等它结束再试，或发 `/restart force` 强制中止并重启。" }
+        : { ok: true },
+  });
+  const reply = await guard({ messageId: "m1", chatId: "c1" });
+  assert.match(String(reply), /自动重启没成功：当前还有回复在生成/);
+  assert.equal(calls.timers.length, 0, "不应调度 shutdown");
+});
+
 test("重启失败时复位，下一次消息还能重试", async () => {
   let attempt = 0;
   const { guard, calls } = makeGuard({

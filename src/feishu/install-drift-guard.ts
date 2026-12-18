@@ -66,7 +66,7 @@ export function createInstallDriftGuard(deps: InstallDriftGuardDeps) {
 
     handled = true;
     try {
-      const result = await deps.restart({ messageId: msg.messageId, chatId: msg.chatId, hasActiveRun: false });
+      const result = await deps.restart({ messageId: msg.messageId, chatId: msg.chatId, hasActiveRun: deps.hasAnyActiveRun() });
       if (!result.ok) {
         handled = false;
         deps.debug?.("feishu.install_drift.restart_failed", { error: result.error });
