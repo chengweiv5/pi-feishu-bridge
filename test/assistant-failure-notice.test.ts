@@ -105,6 +105,24 @@ test("redacts other token shapes (slack / github / aws)", () => {
   assert.doesNotMatch(formatErrorNotice("aws said AKIAIOSFODNN7EXAMPLZ"), /AKIAIOSFODNN7EXAMPLZ/);
 });
 
+test("collapses Windows drive paths (bare and file:///C:/) to a bare filename", () => {
+  const bare = formatErrorNotice("Cannot find module C:/Users/suw/.pi/x/chunk.js");
+  assert.doesNotMatch(bare, /C:\/Users\//);
+  assert.match(bare, /chunk\.js/);
+
+  const framed = formatErrorNotice("at file:///C:/Users/suw/x/chunk.js:12:9");
+  assert.doesNotMatch(framed, /C:\/Users\//);
+  assert.match(framed, /chunk\.js:12:9/);
+});
+
+test("keeps the host of https URLs while collapsing path segments", () => {
+  const notice = formatErrorNotice("fetch failed for https://api.example.com/v1?key=abc123456");
+  assert.match(notice, /api\.example\.com/);
+  assert.match(notice, /key=\*\*\*/);
+  const withPort = formatErrorNotice("wss://relay.example.com:8443/socket closed");
+  assert.match(withPort, /relay\.example\.com:8443/);
+});
+
 test("collapses file:/// ESM stack paths to a bare filename", () => {
   const notice = formatErrorNotice(
     "at file:///Users/suwenguang/github/pi-feishu-bridge/dist/openai-responses-AVMLOXIQ.js:12:9",

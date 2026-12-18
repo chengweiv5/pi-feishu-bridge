@@ -1640,7 +1640,7 @@ export function extractLastAssistantFailure(session: AgentSession): string | und
 }
 
 /** 绝对路径（含 Windows 盘符）与常见 token 形态，展示前一律糊掉 */
-const ABSOLUTE_PATH = /(?:[A-Za-z]:\\|\\\\)[^\s:'"`,;()\[\]]+|(?<![\w.:])\/(?:[^\s:'"`,;()\[\]/]+\/)+[^\s:'"`,;()\[\]/]*/g;
+const ABSOLUTE_PATH = /(?<![\w])\/?[A-Za-z]:[\\/][^\s:'"`,;()\[\]]+|(?<![\w])\\\\[^\s:'"`,;()\[\]]+|(?<![\w.:/])\/(?:[^\s:'"`,;()\[\]/]+\/)+[^\s:'"`,;()\[\]/]*/g;
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/Bearer\s+[A-Za-z0-9._~/+=-]{8,}/gi, "Bearer ***"],
   [/\beyJ[A-Za-z0-9._-]{10,}/g, "eyJ***"],
